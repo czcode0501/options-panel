@@ -28,7 +28,7 @@ NO_QUOTE_WAIT = 600      # 实盘账户在别处登录时，最多等多少秒�
 SERVER_WAIT = 1200       # IB Gateway 和 IBKR 服务器断开时（常见于每晚维护），最多等多少秒让它恢复
 # K 线周期：(看板里的名字, IBKR 的周期, 读取多长的历史)
 # 最后一项是备用的较短历史：较长的那次读取失败时改用它
-BAR_SETS = [("15m", "15 mins", "60 D", "30 D"), ("30m", "30 mins", "120 D", "60 D"),
+BAR_SETS = [("5m", "5 mins", "30 D", "10 D"), ("15m", "15 mins", "120 D", "60 D"), ("30m", "30 mins", "120 D", "60 D"),
             ("1h", "1 hour", "1 Y", "120 D"), ("2h", "2 hours", "2 Y", "1 Y"), ("1d", "1 day", "5 Y", "2 Y")]
 # 可以在看板里选来对比的波动率指数
 INDEXES = ("VIX", "VXN", "RVX", "VXD", "VIX9D", "VIX3M")
@@ -434,7 +434,7 @@ def fetch(ib, symbol, days, ctx):
         if ivmap and sorted(ivmap.values())[len(ivmap) // 2] > 3:     # 数值是百分数时换成小数
             ivmap = {k: v / 100 for k, v in ivmap.items()}
         vol_hist = [[b[0][:10], b[4], ivmap.get(b[0][:10])] for b in daily]
-        recent = next((bars[k][-1][4] for k in ("15m", "30m", "1h", "1d") if bars.get(k)), None)
+        recent = next((bars[k][-1][4] for k in ("5m", "15m", "30m", "1h", "1d") if bars.get(k)), None)
         price = clean(t.marketPrice()) or clean(t.last) or recent or clean(t.close)
         if not price:
             raise RuntimeError("读不到 " + symbol + " 的价格，可能是行情暂时不可用，请稍后重试")
@@ -619,7 +619,7 @@ def demo_fetch(symbol, days):
                 rows.append([e, k, r, oi, round(max(p - 0.03, 0.01), 2), round(p + 0.03, 2), round(p, 2), iv, 100])
             k += step
     f = "%Y-%m-%d %H:%M"
-    bars = {"15m": series(780, 0.002, f, timedelta(minutes=15)), "30m": series(780, 0.003, f, timedelta(minutes=30)),
+    bars = {"5m": series(2340, 0.0012, f, timedelta(minutes=5)), "15m": series(780, 0.002, f, timedelta(minutes=15)), "30m": series(780, 0.003, f, timedelta(minutes=30)),
             "1h": series(840, 0.004, f, timedelta(hours=1)), "2h": series(900, 0.006, f, timedelta(hours=2)),
             "1d": series(1260, 0.012, "%Y-%m-%d", timedelta(days=1))}
     vol_hist = [[b[0], b[4], round(vol + 0.06 * math.sin(i / 45) + rnd.gauss(0, 0.006), 4)]
@@ -830,6 +830,40 @@ def worker():
             print(time.strftime("%H:%M:%S"), symbol, "failed:", msg)
 
 
+# ---------------------------------------------------------------- 交易台
+
+yahoo_cache = {}   # 代码 -> (读取时间, 数据)；雅虎的数据 10 分钟内不重复读取
+YAHOO_TTL = 600
+
+
+def desk_data(symbol, src, force=False):
+    """交易台页面用的数据：IBKR 用看板今天读到的数据，雅虎直接在这里读取。"""
+    import desk
+    if not re.fullmatch(r"[A-Z][A-Z0-9. ]{0,9}", symbol or ""):
+        return {"error": "请输入正确的股票代码，例如 QQQ、SPY、NVDA"}
+    if src == "yahoo":
+        hit = yahoo_cache.get(symbol)
+        if force or not hit or time.time() - hit[0] > YAHOO_TTL:
+            try:
+                data = desk.yahoo_fetch(symbol)
+            except ImportError:
+                return {"error": "还没有安装雅虎数据的程序包。请在命令行运行 pip install yfinance，然后重新启动看板"}
+            except Exception as e:
+                return {"error": "从雅虎读取 " + symbol + " 失败：" + (str(e) or type(e).__name__)}
+            hit = (time.time(), data)
+            yahoo_cache[symbol] = hit
+        data = hit[1]
+    else:
+        data = get_cached(symbol)
+        if not data:
+            return {"error": "还没有 " + symbol + " 今天的 IBKR 数据，请点“读取”让看板先读取"}
+        data = dict(data, source="ib")
+    try:
+        return desk.analyze(data)
+    except Exception as e:
+        return {"error": "计算出错：" + (str(e) or type(e).__name__)}
+
+
 # ---------------------------------------------------------------- 网页服务
 
 class Handler(BaseHTTPRequestHandler):
@@ -860,6 +894,22 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(f.read().encode("utf-8"), "text/html; charset=utf-8")
             except OSError:
                 return self.send("缺少 easy_page.html，请运行 git pull 更新".encode("utf-8"), "text/plain; charset=utf-8", 404)
+        if u.path == "/desk":
+            try:
+                with open(os.path.join(BASE, "desk_page.html"), encoding="utf-8") as f:
+                    return self.send(f.read().encode("utf-8"), "text/html; charset=utf-8")
+            except OSError:
+                return self.send("缺少 desk_page.html，请运行 git pull 更新".encode("utf-8"), "text/plain; charset=utf-8", 404)
+        if u.path.startswith("/static/"):
+            name = os.path.basename(u.path)
+            fp = os.path.join(BASE, "static", name)
+            if not os.path.isfile(fp):
+                return self.send({"error": "not found"}, code=404)
+            with open(fp, "rb") as f:
+                ctype = "application/javascript; charset=utf-8" if name.endswith(".js") else "text/plain; charset=utf-8"
+                return self.send(f.read(), ctype)
+        if u.path == "/api/desk":
+            return self.send(desk_data(symbol, q.get("src", "ib"), q.get("force") == "1"))
         if u.path == "/api/state":
             with lock:
                 return self.send(dict(state, ib=dict(conn), demo=DEMO))
@@ -1000,6 +1050,7 @@ ul{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;font-si
   <section class="panel">
     <div class="row">
       <h1 id="title">期权持仓看板</h1>
+      <a class="btn chip" href="/desk">交易台</a>
       <a class="btn chip" href="/sim">打开期权模拟器</a>
       <a class="btn chip" href="/easy">按支撑阻力选方案</a>
       <span class="grow"></span>
@@ -2313,7 +2364,7 @@ def main():
     print("Options panel is running at", url, "(demo data)" if DEMO else "")
     print("Keep this window open. Press Ctrl+C to stop.")
     if "--no-browser" not in sys.argv:
-        webbrowser.open(url)
+        webbrowser.open(url + ("/desk" if "--desk" in sys.argv else ""))   # --desk：直接打开交易台
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>市场环境</title>
+<script src="/static/lightweight-charts.js"></script>
+<style>
+:root{
+  --bg:#eef0f3; --panel:#ffffff; --ink:#16202e; --muted:#5d6878; --line:#d5dae2; --grid:#eef1f5;
+  --accent:#1f5fbf; --accent-soft:#e3ecfa;
+  --good:#0d7a4f; --good-soft:#e2f3ea; --warn:#b5650a; --warn-soft:#fbeedd; --bad:#c0392b; --bad-soft:#f9e3e0;
+  --font:"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif; --num:Consolas,"SFMono-Regular",monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root{ --bg:#10151d; --panel:#19212c; --ink:#e6ebf2; --muted:#93a0b3; --line:#2c3746; --grid:#1f2833;
+    --accent:#6fa4f5; --accent-soft:#1e2c44;
+    --good:#3fc48d; --good-soft:#15302a; --warn:#f0a94a; --warn-soft:#33281a; --bad:#f0776a; --bad-soft:#3a1f1e; color-scheme:dark; }
+}
+*{box-sizing:border-box}
+[hidden]{display:none !important}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font-family:var(--font);font-size:14px;line-height:1.55}
+main{max-width:1320px;margin:0 auto;padding:18px 16px 56px;display:flex;flex-direction:column;gap:14px}
+h1{font-size:21px;margin:0;font-weight:600}
+h2{font-size:15px;margin:0;font-weight:600}
+.sub{color:var(--muted);font-size:12.5px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;display:flex;flex-direction:column;gap:12px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.grow{flex:1}
+.btn{border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:6px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer;text-decoration:none;display:inline-block}
+.btn:hover{border-color:var(--accent)}
+button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.num{font-family:var(--num)}
+
+/* 顶部：风险分 + 模型输出 */
+.hero{display:grid;grid-template-columns:260px 1fr;gap:16px}
+@media (max-width:900px){ .hero{grid-template-columns:1fr} }
+.dial{border-radius:10px;padding:18px;display:flex;flex-direction:column;gap:6px;justify-content:center}
+.dial .k{font-size:13px;color:var(--muted)}
+.dial .score{font-family:var(--num);font-size:58px;font-weight:700;line-height:1}
+.dial .tier{font-size:17px;font-weight:600}
+.t-good{background:var(--good-soft)} .t-good .score,.t-good .tier{color:var(--good)}
+.t-warn{background:var(--warn-soft)} .t-warn .score,.t-warn .tier{color:var(--warn)}
+.t-bad{background:var(--bad-soft)} .t-bad .score,.t-bad .tier{color:var(--bad)}
+.t-none{background:var(--grid)}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+@media (max-width:1100px){ .stats{grid-template-columns:repeat(2,minmax(0,1fr))} }
+.stat{border:1px solid var(--line);border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:2px;min-width:0}
+.stat .k{font-size:12px;color:var(--muted)}
+.stat .v{font-family:var(--num);font-size:22px;font-weight:600}
+.stat .d{font-size:12px;color:var(--muted)}
+.trust{display:inline-flex;gap:6px;align-items:center;font-size:12.5px;padding:3px 10px;border-radius:999px}
+.trust.ok{background:var(--good-soft);color:var(--good)} .trust.no{background:var(--warn-soft);color:var(--warn)}
+
+/* 三个问题 */
+.qs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+@media (max-width:1000px){ .qs{grid-template-columns:1fr} }
+.q{display:flex;flex-direction:column;gap:8px}
+.q .title{font-size:13px;color:var(--muted)}
+.pill{align-self:flex-start;font-weight:600;font-size:16px;padding:3px 12px;border-radius:999px}
+.pill.good{background:var(--good-soft);color:var(--good)} .pill.warn{background:var(--warn-soft);color:var(--warn)}
+.pill.bad{background:var(--bad-soft);color:var(--bad)} .pill.neutral{background:var(--grid);color:var(--ink)}
+.q ul{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:6px;font-size:12.5px}
+.q li{display:grid;grid-template-columns:16px 1fr auto;gap:6px;align-items:baseline}
+.q li .r{grid-column:2 / 4;color:var(--muted);font-size:11.5px}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block;background:var(--line)}
+.dot.good{background:var(--good)} .dot.warn{background:var(--warn)} .dot.bad{background:var(--bad)}
+details summary{cursor:pointer;color:var(--accent);font-size:12.5px}
+
+/* 组风险条 */
+.groups{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 24px}
+@media (max-width:900px){ .groups{grid-template-columns:1fr} }
+.bar{display:grid;grid-template-columns:96px 1fr 40px;gap:10px;align-items:center;font-size:13px}
+.track{height:10px;border-radius:5px;background:var(--grid);position:relative;overflow:hidden}
+.track i{position:absolute;left:0;top:0;bottom:0;border-radius:5px}
+.track b{position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:var(--muted);opacity:.5}
+
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{padding:6px 10px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--muted);font-weight:500}
+th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
+td.n{font-family:var(--num)}
+.tablewrap{overflow-x:auto}
+#chart{height:380px}
+.warnbox{border-left:3px solid var(--warn);padding:8px 12px;background:var(--warn-soft);border-radius:6px;font-size:13px}
+.errbox{border-left:3px solid var(--bad);padding:8px 12px;background:var(--bad-soft);border-radius:6px;font-size:13px}
+</style>
+</head>
+<body>
+<main>
+  <section class="panel">
+    <div class="row">
+      <h1>市场环境</h1>
+      <span class="sub" id="asof"></span>
+      <span class="grow"></span>
+      <a class="btn" href="/desk">交易台</a>
+      <a class="btn" href="/">期权持仓看板</a>
+      <button class="btn" id="refresh" type="button">重新计算</button>
+    </div>
+    <div class="sub" id="status">正在读取本地数据…</div>
+    <div id="msg" hidden></div>
+  </section>
+
+  <div id="body" hidden>
+  <section class="panel">
+    <div class="row"><h2>现在进场的风险</h2><span class="grow"></span><span id="trust"></span></div>
+    <div class="hero">
+      <div class="dial" id="dial">
+        <span class="k">风险分（0 = 最安全，100 = 最危险）</span>
+        <span class="score" id="score">—</span>
+        <span class="tier" id="tier"></span>
+        <span class="sub" id="tierdo"></span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:10px">
+        <div class="stats" id="stats"></div>
+        <div class="sub" id="modelnote"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="qs" id="qs"></section>
+
+  <section class="panel">
+    <div class="row"><h2>风险来自哪里</h2><span class="sub">每组 0–100 分，越高越危险；中线 = 过去 5 年的中位水平</span></div>
+    <div class="groups" id="groups"></div>
+    <details><summary>查看 16 个因子的当前数值</summary>
+      <div class="tablewrap" style="margin-top:8px"><table><thead><tr><th>因子</th><th>组</th><th>当前值</th><th>风险分</th></tr></thead><tbody id="ftab"></tbody></table></div>
+    </details>
+  </section>
+
+  <section class="panel">
+    <div class="row"><h2>标普 500 与回撤概率（近 3 年）</h2><span class="grow"></span><span class="sub">上：指数；下：模型每天给出的未来 20 日回撤 ≥ 5% 的概率（滚动计算，只用当天之前的数据）</span></div>
+    <div id="chart"></div>
+  </section>
+
+  <section class="panel">
+    <div class="row"><h2>模型可信度</h2><span class="grow"></span><span class="sub" id="calnote"></span></div>
+    <div class="tablewrap"><table><thead><tr><th>预测概率区间</th><th>天数</th><th>平均预测</th><th>实际发生</th></tr></thead><tbody id="caltab"></tbody></table></div>
+    <div class="sub">做法：从第 500 个有结果的交易日起，每天只用当时已经知道结果的历史，按当天的综合分所在档位估计概率，再和后来真实发生的情况对照。相邻日子的 20 日窗口互相重叠，有效样本比天数少得多。</div>
+  </section>
+
+  <section class="panel">
+    <h2>说明</h2>
+    <ul class="sub" style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px" id="notes"></ul>
+  </section>
+  </div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const pct=(x,d=1)=>x==null?'—':(x*100).toFixed(d)+'%';
+const spct=(x,d=1)=>x==null?'—':(x>=0?'+':'')+(x*100).toFixed(d)+'%';
+const TIER={'低':['t-good','正常仓位，回调就是机会'],'中':['t-warn','半仓以内，等回踩关键价位再进，不追高'],
+            '高':['t-bad','只做短线、轻仓，必须带止损'],'极高':['t-bad','不开新仓；只有「恐慌中」且交易台价位合流很强时才考虑小仓试探']};
+const DOT={'安全':'good','警惕':'warn','危险':'bad','无数据':''};
+let chart=null, polling=null;
+
+function fmtFactor(f){
+  const v=f.value; if(v==null) return '—';
+  if(['trend_dist','trend_slope','rsp_spy','hyg_lqd','dxy_chg','iwm_spy','smh_spy'].includes(f.key)) return spct(v);
+  if(['above50','above200','upvol'].includes(f.key)) return pct(v,0);
+  if(f.key==='nhnl') return spct(v);
+  if(f.key==='tnx_chg') return (v>=0?'+':'')+v.toFixed(2)+' 个百分点';
+  if(f.key==='rv20') return pct(v);
+  if(f.key==='dist_days') return v.toFixed(0)+' 天';
+  return v.toFixed(2);
+}
+function riskColor(x){ return x==null?'var(--line)':(x<40?'var(--good)':(x<65?'var(--warn)':'var(--bad)')); }
+
+function render(d){
+  $('body').hidden=false;
+  const m=d.model, gen=(d.generated||'').replace('T',' ');
+  $('asof').textContent='数据截至 '+d.as_of+' 收盘'+(gen?' · 计算于 '+gen:'')+(d.sources&&d.sources.length?' · 来源 '+d.sources.join('、'):'');
+  // 风险分
+  const t=TIER[m.tier]||['t-none',''];
+  $('dial').className='dial '+t[0];
+  $('score').textContent=m.risk_score==null?'—':Math.round(m.risk_score);
+  $('tier').textContent=m.tier?m.tier+'风险':'数据不足';
+  $('tierdo').textContent=t[1]?'参考做法：'+t[1]:'';
+  const cal=m.calibration;
+  $('trust').innerHTML=cal?(cal.trusted?'<span class="trust ok">● 模型可信：滚动预测比“猜历史平均”准 '+(cal.skill*100).toFixed(1)+'%</span>'
+    :'<span class="trust no">● 模型暂不可信：滚动预测没有比“猜历史平均”更准，概率仅供参考，以下面的因子为主</span>'):'';
+  const q=m.fwd_q;
+  let h='';
+  h+=stat('未来 '+m.horizon+' 日回撤 ≥ '+Math.round(-m.dd_event*100)+'% 的概率',pct(m.prob),'历史平均 '+pct(m.base)+(m.prob!=null&&m.base?'，是平均的 '+(m.prob/m.base).toFixed(1)+' 倍':''));
+  h+=stat('同类状态之后 20 日收益',q?spct(q[1]):'—',q?'差的 10%：'+spct(q[0])+'，好的 10%：'+spct(q[2]):'样本不足');
+  h+=stat('仓位上限参考',m.position_cap==null?'—':pct(m.position_cap,0),'按 15% 年化波动目标和回撤概率折算，只是参考');
+  h+=stat('这个状态的历史样本',m.samples?m.samples+' 天':'—','综合分第 '+(m.bin==null?'—':(m.bin+1))+' 档（共 10 档），综合分 '+(m.composite==null?'—':m.composite.toFixed(0)));
+  $('stats').innerHTML=h;
+  $('modelnote').textContent='这是条件概率：历史上和今天状态相似的日子，之后 20 个交易日里发生了什么。它不是对明天涨跌的预测。';
+  // 三个问题
+  $('qs').innerHTML=d.questions.map(qq=>{
+    const items=qq.items.map(it=>{
+      const tone=it.level!==undefined?DOT[it.level]:(it.hit?(qq.q.indexOf('底部')>=0&&it.name.startsWith('确认')?'good':'bad'):'');
+      const val=it.value!==undefined?'<span class="num">'+it.value+'</span>':(it.hit?'<b>是</b>':'否');
+      return '<li><span class="dot '+tone+'"></span><span>'+it.name+'</span>'+val+(it.rule?'<span class="r">'+it.rule+'</span>':'')+'</li>';
+    }).join('');
+    return '<div class="panel q"><span class="title">'+qq.q+'</span><span class="pill '+qq.tone+'">'+qq.verdict+'</span><div>'+qq.summary+'</div><details><summary>依据</summary><ul style="margin-top:8px">'+items+'</ul></details></div>';
+  }).join('');
+  // 组
+  $('groups').innerHTML=Object.entries(m.groups).map(([k,v])=>'<div class="bar"><span>'+k+'</span><div class="track"><i style="width:'+(v==null?0:v)+'%;background:'+riskColor(v)+'"></i><b></b></div><span class="num">'+(v==null?'—':Math.round(v))+'</span></div>').join('');
+  $('ftab').innerHTML=d.factors.map(f=>'<tr><td>'+f.name+'</td><td>'+f.group+'</td><td class="n">'+fmtFactor(f)+'</td><td class="n" style="color:'+riskColor(f.risk)+'">'+(f.risk==null?'—':Math.round(f.risk))+'</td></tr>').join('');
+  // 可信度
+  if(cal){
+    $('caltab').innerHTML=cal.table.map(r=>'<tr><td>'+r.range+'</td><td class="n">'+r.days+'</td><td class="n">'+r.predicted+'%</td><td class="n">'+r.actual+'%</td></tr>').join('');
+    $('calnote').textContent=cal.from+' 起 '+cal.days+' 个交易日 · Brier '+cal.brier+'（越小越好），永远猜历史平均是 '+cal.brier_base;
+  } else { $('caltab').innerHTML='<tr><td colspan="4">历史还不够长，暂时算不出</td></tr>'; }
+  // 说明
+  const notes=[d.note,'风险分 = 今天的回撤概率在历史上所有日子里的分位，所以它是相对的：80 分表示比历史上 80% 的日子更危险。',
+    '「底部已确认」期间风险分最高封顶 50：确认刚出现时趋势和波动分项还很难看，不封顶会在最好的买点喊你别买。',
+    '因子分位只用过去 5 年的数据滚动计算；阈值和分档是起点，以后会按回测结果调整。','仓位和下单由你自己决定，面板只给风险。'];
+  if(d.demo) notes.unshift('<b>演示数据</b>：这是模拟行情，数字没有参考意义。');
+  $('notes').innerHTML=notes.filter(Boolean).map(n=>'<li>'+n+'</li>').join('');
+  drawChart(d.history||[]);
+}
+function stat(k,v,dd){ return '<div class="stat"><span class="k">'+k+'</span><span class="v">'+v+'</span><span class="d">'+dd+'</span></div>'; }
+
+function css(v){ return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
+function drawChart(rows){
+  const el=$('chart'); if(!window.LightweightCharts || !rows.length) return;
+  if(chart){ chart.remove(); chart=null; }
+  chart=LightweightCharts.createChart(el,{autoSize:true,layout:{background:{color:'transparent'},textColor:css('--muted'),fontFamily:css('--font')},
+    grid:{vertLines:{color:css('--grid')},horzLines:{color:css('--grid')}},rightPriceScale:{borderColor:css('--line')},timeScale:{borderColor:css('--line')},
+    crosshair:{mode:0}});
+  const LS=LightweightCharts.LineSeries;
+  const s1=chart.addSeries(LS,{color:css('--accent'),lineWidth:2,priceLineVisible:false,title:'标普 500'},0);
+  s1.setData(rows.map(r=>({time:r[0],value:r[1]})));
+  const s2=chart.addSeries(LS,{color:css('--bad'),lineWidth:1.5,priceLineVisible:false,title:'回撤概率 %',priceFormat:{type:'custom',formatter:v=>v.toFixed(0)+'%'}},1);
+  s2.setData(rows.filter(r=>r[2]!=null).map(r=>({time:r[0],value:r[2]*100})));
+  try{ chart.panes()[1].setHeight(130); }catch(e){}
+  chart.timeScale().fitContent();
+}
+
+async function load(){
+  let d;
+  try{ d=await fetch('/api/market').then(r=>r.json()); }
+  catch(e){ $('status').textContent='看板程序没有响应：请确认启动它的窗口还开着。'; return; }
+  const st=d.status||{};
+  let s='';
+  if(st.state==='running') s='后台正在更新数据：'+(st.progress||'')+'（页面会自动刷新）';
+  else if(st.state==='error') s='上次更新失败：'+st.error+'。页面显示的是本地已有的最近一次结果。';
+  else s='数据已是最新。每个交易日美东 16:30 以后会自动更新。';
+  $('status').textContent=s;
+  $('msg').hidden=true;
+  if(d.snapshot){ render(d.snapshot); }
+  else {
+    $('msg').hidden=false; $('msg').className=st.state==='error'?'errbox':'warnbox';
+    $('msg').innerHTML=st.state==='error'?'还没有可显示的结果，更新失败：'+st.error
+      :'第一次使用：正在下载 2000 年以来约 500 只成分股和十几个指数的日线（只需要一次，约几分钟到十几分钟），完成后自动显示。';
+  }
+  clearTimeout(polling);
+  if(st.state==='running') polling=setTimeout(load,5000);
+}
+$('refresh').addEventListener('click',async()=>{ $('status').textContent='正在补数据并重新计算…'; try{ await fetch('/api/market/refresh'); }catch(e){} setTimeout(load,1500); });
+window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>load());
+load();
+</script>
+</body>
+</html>

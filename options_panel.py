@@ -26,10 +26,9 @@ RECHECK_SECONDS = 45     # 等服务器恢复时，每隔多少秒重新连一�
 MAX_RECONNECT = 4        # 读取中途断线时最多自动重连几次
 NO_QUOTE_WAIT = 600      # 实盘账户在别处登录时，最多等多少秒让你退出那边的登录
 SERVER_WAIT = 1200       # IB Gateway 和 IBKR 服务器断开时（常见于每晚维护），最多等多少秒让它恢复
-# K 线周期：(看板里的名字, IBKR 的周期, 读取多长的历史)
-# 最后一项是备用的较短历史：较长的那次读取失败时改用它
-BAR_SETS = [("5m", "5 mins", "30 D", "10 D"), ("15m", "15 mins", "120 D", "60 D"), ("30m", "30 mins", "120 D", "60 D"),
-            ("1h", "1 hour", "1 Y", "120 D"), ("2h", "2 hours", "2 Y", "1 Y"), ("1d", "1 day", "5 Y", "2 Y")]
+# K 线和隐含波动率历史按需读取，规则见 ib_history.py：
+# 打开一个代码时只读默认的短范围，你在页面上选了更早的起始日期才补读缺的那一段
+BAR_KEYS = ("5m", "15m", "30m", "1h", "2h", "1d")
 # 可以在看板里选来对比的波动率指数
 INDEXES = ("VIX", "VXN", "RVX", "VXD", "VIX9D", "VIX3M")
 DEMO = "--demo" in sys.argv   # 演示模式：不连接 IBKR，用模拟数据
@@ -38,10 +37,15 @@ PORT_ARG = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv e
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE, "options_data")
 os.makedirs(DATA_DIR, exist_ok=True)
+BARS_DIR = os.path.join(DATA_DIR, "bars")
+sys.path.insert(0, BASE)
+import ib_history
+# 所有历史数据请求共用一个限速队列；等待时继续接收 IBKR 的消息，并且能被“停止”打断
+PACER = ib_history.Pacer(sleeper=lambda s: wait(IBREF["ib"], s))
 
 lock = threading.Lock()
 jobs = queue.Queue()
-state = {"symbol": None, "status": "idle", "msg": "", "done": 0, "total": 0, "error": ""}
+state = {"symbol": None, "status": "idle", "job": "", "msg": "", "done": 0, "total": 0, "error": "", "notice": ""}
 cache = {}   # 代码 -> 当天的数据
 conn = {"connected": False, "port": None, "account": ""}   # 和 IB Gateway 的连接情况，显示在页面上
 cancel_flag = threading.Event()
@@ -392,48 +396,68 @@ def has_quote(r):
     return r[4] is not None or r[5] is not None or r[6] is not None
 
 
+def bar_row(b):
+    return [str(b.date)[:16], b.open, b.high, b.low, b.close, clean(b.volume) or 0]
+
+
+def ensure_bars(ib, stk, symbol, want, defaults=True):
+    """按需读取 K 线和隐含波动率历史。want：{周期: 起始日期}。
+    defaults=True 时，交易台要用的几个周期也按默认的短范围准备好（本地已有就只补最新的一段）。
+    返回要在页面上提示的说明。"""
+    today = date.today()
+    plan = {k: (today - timedelta(days=d)).isoformat() for k, d in ib_history.DEFAULT_DAYS.items()} if defaults else {}
+    for k, start in want.items():
+        if k in ib_history.SPECS and start:
+            plan[k] = min(plan.get(k, start), start)
+    if want.get("iv"):                      # 隐含波动率图按日线的日期画，日线也要覆盖到同一天
+        plan["1d"] = min(plan.get("1d", want["iv"]), want["iv"])
+    notes = []
+    for k, start in plan.items():
+        check_cancel()
+        try:
+            _, note = ib_history.ensure(ib, stk, BARS_DIR, symbol, k, start, PACER,
+                                        bar_row if k != "iv" else (lambda b: [str(b.date)[:10], b.close]),
+                                        on_msg=lambda m: set_state(msg=m))
+            if note and k in want:
+                notes.append(f"{k} 周期：{note}。")
+        except ConnectionError:
+            raise
+        except Cancelled:
+            raise
+        except Exception as e:
+            print(time.strftime("%H:%M:%S"), symbol, k, "history failed:", type(e).__name__, e)
+            notes.append(f"{k} 周期的历史这次没读到（IBKR 没有回应），先显示本地已有的部分。")
+    return notes
+
+
+def local_bars(symbol):
+    """从本地读出这个代码所有周期的 K 线，以及“日期、收盘价、隐含波动率”的序列。不连 IBKR。"""
+    bars = {k: ib_history.stored(BARS_DIR, symbol, k) for k in BAR_KEYS}
+    bars = {k: v for k, v in bars.items() if v}
+    ivrows = ib_history.stored(BARS_DIR, symbol, "iv")
+    ivmap = {r[0][:10]: r[4] if len(r) > 4 else r[1] for r in ivrows if (r[4] if len(r) > 4 else r[1])}
+    ivmap = {k: v for k, v in ivmap.items() if v and v > 0}
+    if ivmap and sorted(ivmap.values())[len(ivmap) // 2] > 3:     # 数值是百分数时换成小数
+        ivmap = {k: v / 100 for k, v in ivmap.items()}
+    vol_hist = [[b[0][:10], b[4], ivmap.get(b[0][:10])] for b in bars.get("1d", [])]
+    return bars, vol_hist
+
+
 def fetch(ib, symbol, days, ctx):
     """读取一个代码的全部数据。ctx 保存已完成的步骤：连接中断重连后从断点继续，不用从头再来。"""
     from ib_async import Stock, Option
 
     if "base" not in ctx:
-        set_state(msg="正在查询 " + symbol + " 的行情和历史价格", done=0, total=0)
+        set_state(msg="正在查询 " + symbol + " 的行情", done=0, total=0)
         stk = Stock(symbol, "SMART", "USD")
         retry(ib.qualifyContracts, stk)
         if not stk.conId:
             raise RuntimeError("在 IBKR 里找不到代码 " + symbol + "，请检查拼写（目前只支持美股和 ETF）")
         t = retry(ib.reqTickers, stk)[0]
         wait_server(ib)
-        bar = lambda b: [str(b.date)[:16], b.open, b.high, b.low, b.close, clean(b.volume) or 0]
-        bars = {}
-        for n, (key, size, dur, shorter) in enumerate(BAR_SETS):
-            set_state(msg=f"正在读取 K 线：{n + 1}/{len(BAR_SETS)}")
-            got = []
-            for d in (dur, shorter):
-                check_cancel()
-                try:
-                    got = ib.reqHistoricalData(stk, endDateTime="", durationStr=d, barSizeSetting=size,
-                                               whatToShow="TRADES", useRTH=True, timeout=40)
-                except ConnectionError:
-                    raise
-                except Exception:
-                    got = []
-                if got:
-                    break
-            bars[key] = [bar(b) for b in got]
-        daily = bars["1d"]
-        set_state(msg="正在读取隐含波动率历史")
-        try:
-            ivb = ib.reqHistoricalData(stk, endDateTime="", durationStr="5 Y", barSizeSetting="1 day",
-                                       whatToShow="OPTION_IMPLIED_VOLATILITY", useRTH=True, timeout=40)
-        except ConnectionError:
-            raise
-        except Exception:
-            ivb = []
-        ivmap = {str(b.date)[:10]: b.close for b in ivb if b.close and b.close > 0}
-        if ivmap and sorted(ivmap.values())[len(ivmap) // 2] > 3:     # 数值是百分数时换成小数
-            ivmap = {k: v / 100 for k, v in ivmap.items()}
-        vol_hist = [[b[0][:10], b[4], ivmap.get(b[0][:10])] for b in daily]
+        notes = ensure_bars(ib, stk, symbol, ctx.get("want") or {})
+        bars, vol_hist = local_bars(symbol)
+        daily = bars.get("1d") or []
         recent = next((bars[k][-1][4] for k in ("5m", "15m", "30m", "1h", "1d") if bars.get(k)), None)
         price = clean(t.marketPrice()) or clean(t.last) or recent or clean(t.close)
         if not price:
@@ -441,20 +465,27 @@ def fetch(ib, symbol, days, ctx):
         vol = max(hist_vol([b[4] for b in daily]) * 1.2, 0.12)
         ctx["stk"] = stk
         ctx["base"] = {"price": price, "bars": bars, "vol": vol_hist, "hv": vol}
+        for n in notes:
+            ib_notices.add(n)
 
     stk, price, vol = ctx["stk"], ctx["base"]["price"], ctx["base"]["hv"]
 
     if "expiries" not in ctx:
-        set_state(msg="正在读取 " + symbol + " 的期权到期日")
-        try:
-            params = [p for p in retry(ib.reqSecDefOptParams, symbol, "", "STK", stk.conId, tries=2)
-                      if p.exchange == "SMART"]
-        except (asyncio.TimeoutError, TimeoutError):
-            params = None                 # 这个请求偶尔一直没有回应，改用下面的备用办法
-        if params:
-            chain = max(params, key=lambda p: len(p.expirations))
+        from types import SimpleNamespace
+        old = None if ctx.get("force") else get_cached(symbol)
+        if old and old.get("chain"):      # 今天已经查过到期日列表，不再重复请求
+            chain = SimpleNamespace(**old["chain"])
         else:
-            chain = chain_from_details(ib, symbol, price)
+            set_state(msg="正在读取 " + symbol + " 的期权到期日")
+            try:
+                params = [p for p in retry(ib.reqSecDefOptParams, symbol, "", "STK", stk.conId, tries=2)
+                          if p.exchange == "SMART"]
+            except (asyncio.TimeoutError, TimeoutError):
+                params = None                 # 这个请求偶尔一直没有回应，改用下面的备用办法
+            if params:
+                chain = max(params, key=lambda p: len(p.expirations))
+            else:
+                chain = chain_from_details(ib, symbol, price)
         if not chain.expirations:
             raise RuntimeError(symbol + " 没有可交易的期权")
         today = date.today()
@@ -466,9 +497,21 @@ def fetch(ib, symbol, days, ctx):
                 expiries.append((e, d))
         if not expiries:
             raise RuntimeError(symbol + " 在未来 " + str(days) + " 天内没有到期的期权，请把读取范围调大")
-        ctx["chain"], ctx["expiries"], ctx["listed"] = chain, expiries, {}
+        # 今天已经读到的到期日沿用旧数据：读取范围从 30 天改成 60 天时，只读 31～60 天的那几个到期日
+        reuse = []
+        if old:
+            want = {e for e, _ in expiries}
+            have = {r[0] for r in old.get("rows", [])}
+            reuse = [r for r in old["rows"] if r[0] in want]
+            expiries = [(e, d) for e, d in expiries if e not in have]
+            if reuse:
+                print(time.strftime("%H:%M:%S"), symbol, "reusing", len({r[0] for r in reuse}),
+                      "expiries read earlier today,", len(expiries), "new")
+        ctx["chain"], ctx["expiries"], ctx["listed"], ctx["reuse"] = chain, expiries, {}, reuse
 
     chain, expiries, listed = ctx["chain"], ctx["expiries"], ctx["listed"]
+    if not expiries:                      # 需要的到期日今天都读过了
+        return build_data(ctx, symbol, days, ctx["reuse"])
 
     # 第一步：列出每个到期日的全部合约（已列出的到期日不再重复查询）
     for n, (e, d) in enumerate(expiries):
@@ -550,14 +593,17 @@ def fetch(ib, symbol, days, ctx):
     if quoted < max(10, 0.05 * len(out)):
         raise RuntimeError(f"找到了 {len(out)} 张 {symbol} 的期权合约，但几乎没有拿到报价（只有 {quoted} 张有价格）。"
                            "通常是 IBKR 这时没有给这个账户行情，可以运行 python diagnose.py 查看原因。")
-    return build_data(ctx, symbol, days, out)
+    return build_data(ctx, symbol, days, ctx.get("reuse", []) + out)
 
 
 def build_data(ctx, symbol, days, rows):
     b = ctx["base"]
+    ch = ctx.get("chain")
+    chain = {"expirations": list(ch.expirations), "tradingClass": ch.tradingClass} if ch is not None else None
+    rows = sorted(rows, key=lambda r: (r[0], r[1], r[2]))
     return {"v": 4, "symbol": symbol, "price": b["price"],
             "generated": datetime.now().isoformat(timespec="minutes"),
-            "max_days": days, "bars": b["bars"], "vol": b["vol"], "rows": rows}
+            "max_days": days, "bars": b["bars"], "vol": b["vol"], "rows": rows, "chain": chain}
 
 
 def partial_data(ctx, symbol, days):
@@ -567,8 +613,7 @@ def partial_data(ctx, symbol, days):
     got = [r for r in ctx["rows"].values() if has_quote(r)]
     if len(got) < max(20, 0.7 * len(ctx["contracts"])):
         return None
-    rows = sorted(ctx["rows"].values(), key=lambda r: (r[0], r[1], r[2]))
-    return build_data(ctx, symbol, days, rows)
+    return build_data(ctx, symbol, days, ctx.get("reuse", []) + list(ctx["rows"].values()))
 
 
 # ---------------------------------------------------------------- 演示数据（不连接 IBKR）
@@ -684,9 +729,9 @@ def wait(ib, seconds):
             time.sleep(0.5)
 
 
-def load_symbol(ib, symbol, days):
+def load_symbol(ib, symbol, days, force=False, want=None):
     """读取一个代码：断线自动重连并从断点继续；实盘账户在别处登录时暂停等待，退出后自动继续。"""
-    ctx, fails, waited, slow = {}, 0, 0, 0
+    ctx, fails, waited, slow = {"force": force, "want": want or {}}, 0, 0, 0
     while True:
         try:
             if not ib.isConnected():
@@ -764,6 +809,52 @@ def load_symbol(ib, symbol, days):
                 wait(None, 1)
 
 
+stk_cache = {}   # 代码 -> 已确认的合约，补读 K 线时不再重复查询
+
+
+def load_bars(ib, symbol, key, start):
+    """页面上选了更早的起始日期：只补读这个周期缺的那一段，然后更新今天的数据文件。"""
+    from ib_async import Stock
+    for attempt in range(MAX_RECONNECT + 1):
+        try:
+            if not ib.isConnected():
+                set_state(msg="正在连接 IB Gateway")
+                connect_ib(ib)
+            stk = stk_cache.get(symbol)
+            if stk is None:
+                stk = Stock(symbol, "SMART", "USD")
+                retry(ib.qualifyContracts, stk)
+                if not stk.conId:
+                    raise RuntimeError("在 IBKR 里找不到代码 " + symbol)
+                stk_cache[symbol] = stk
+            return ensure_bars(ib, stk, symbol, {key: start}, defaults=False)
+        except (Cancelled, RuntimeError):
+            raise
+        except Exception as e:
+            if not is_conn_error(e) or attempt >= MAX_RECONNECT:
+                raise
+            try:
+                ib.disconnect()
+            except Exception:
+                pass
+            conn["connected"] = False
+            set_state(msg="和 IB Gateway 的连接中断了，正在重连")
+            wait(None, 5 * (attempt + 1))
+
+
+def update_cached_bars(symbol):
+    """把本地最新的 K 线写回今天的数据（页面读 /api/data 时就能拿到）。"""
+    d = get_cached(symbol)
+    if not d:
+        return
+    bars, vol_hist = local_bars(symbol)
+    d = dict(d, bars=bars, vol=vol_hist)
+    with lock:
+        cache[symbol] = d
+    with open(cache_path(symbol), "w", encoding="utf-8") as f:
+        json.dump(d, f)
+
+
 def worker():
     ib = None
     if not DEMO:
@@ -796,7 +887,27 @@ def worker():
                 holder["error"] = str(e) or type(e).__name__
             holder["ev"].set()
             continue
-        _, symbol, days = job
+        if job[0] == "bars":           # 只补读一个周期的 K 线
+            _, symbol, key, start = job
+            try:
+                if DEMO:
+                    time.sleep(0.5)
+                    notes = []
+                else:
+                    notes = load_bars(ib, symbol, key, start)
+                    update_cached_bars(symbol)
+                set_state(status="ready", msg="", error="", notice=" ".join(notes))
+                print(time.strftime("%H:%M:%S"), symbol, key, "history from", start, "ok")
+            except Cancelled:
+                set_state(status="error", error="已停止读取。", msg="")
+            except Exception as e:
+                msg = str(e) or type(e).__name__
+                if is_conn_error(e):
+                    msg = "和 IB Gateway 的连接中断了。请确认它已登录后再选一次起始日期"
+                set_state(status="error", error=msg, msg="")
+                print(time.strftime("%H:%M:%S"), symbol, key, "history failed:", msg)
+            continue
+        _, symbol, days, force, want = job
         ib_notices.clear()
         ib_codes.clear()
         started = time.time()
@@ -804,7 +915,7 @@ def worker():
             if DEMO:
                 data = demo_fetch(symbol, days)
             else:
-                data = load_symbol(ib, symbol, days)
+                data = load_symbol(ib, symbol, days, force, want)
             data["notice"] = " ".join(sorted(ib_notices))
             with lock:
                 cache[symbol] = data
@@ -864,6 +975,43 @@ def desk_data(symbol, src, force=False):
         return {"error": "计算出错：" + (str(e) or type(e).__name__)}
 
 
+# ---------------------------------------------------------------- 市场环境（首页）
+
+MARKET = {"collector": None, "error": ""}
+
+
+def start_market():
+    """后台采集日线并计算风险模型。缺少 pandas 等程序包时只在页面上提示，不影响期权看板。"""
+    if DEMO:
+        return
+    try:
+        from market import collector
+        MARKET["collector"] = collector
+        collector.start_background()
+    except ImportError as e:
+        MARKET["error"] = f"市场环境需要的程序包没有装：{e.name}。请运行 pip install -r requirements.txt，然后重新启动看板。"
+        print(MARKET["error"])
+
+
+def market_data():
+    if DEMO or not MARKET.get("collector"):
+        if MARKET.get("error"):
+            return {"status": {"state": "error", "error": MARKET["error"]}, "snapshot": None}
+        try:
+            with open(os.path.join(BASE, "market", "demo_snapshot.json"), encoding="utf-8") as f:
+                return {"status": {"state": "ok"}, "snapshot": json.load(f)}
+        except OSError:
+            return {"status": {"state": "error", "error": "演示模式没有市场环境数据"}, "snapshot": None}
+    from market import store
+    c = MARKET["collector"]
+    try:
+        snap = store.latest_snapshot()
+    except Exception as e:
+        snap = None
+        c.status.update(state="error", error="读取本地数据库失败：" + str(e))
+    return {"status": dict(c.status), "snapshot": snap}
+
+
 # ---------------------------------------------------------------- 网页服务
 
 class Handler(BaseHTTPRequestHandler):
@@ -894,6 +1042,18 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(f.read().encode("utf-8"), "text/html; charset=utf-8")
             except OSError:
                 return self.send("缺少 easy_page.html，请运行 git pull 更新".encode("utf-8"), "text/plain; charset=utf-8", 404)
+        if u.path == "/market":
+            try:
+                with open(os.path.join(BASE, "market_page.html"), encoding="utf-8") as f:
+                    return self.send(f.read().encode("utf-8"), "text/html; charset=utf-8")
+            except OSError:
+                return self.send("缺少 market_page.html，请运行 git pull 更新".encode("utf-8"), "text/plain; charset=utf-8", 404)
+        if u.path == "/api/market":
+            return self.send(market_data())
+        if u.path == "/api/market/refresh":
+            if MARKET.get("collector"):
+                threading.Thread(target=MARKET["collector"].run_once, kwargs={"force": True}, daemon=True).start()
+            return self.send({"ok": True})
         if u.path == "/desk":
             try:
                 with open(os.path.join(BASE, "desk_page.html"), encoding="utf-8") as f:
@@ -953,6 +1113,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({"name": name, "rows": rows})
         if u.path == "/api/data":
             d = get_cached(symbol)
+            if d:      # 每个周期已经请求过的最早日期：页面据此判断要不要补读（上市不久的代码不会反复去读）
+                d = dict(d, starts={k: ib_history.BarStore(BARS_DIR, symbol, k).start for k in ib_history.SPECS})
             return self.send(d if d else {"error": "还没有 " + symbol + " 的数据"})
         if u.path == "/api/load":
             if not re.fullmatch(r"[A-Z][A-Z0-9. ]{0,9}", symbol):
@@ -966,8 +1128,21 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 if state["status"] == "loading":
                     return self.send({"status": "busy", "symbol": state["symbol"]})
-                state.update(symbol=symbol, status="loading", msg="准备读取", done=0, total=0, error="")
-            jobs.put(("chain", symbol, days))
+                state.update(symbol=symbol, status="loading", job="chain", msg="准备读取", done=0, total=0, error="")
+            jobs.put(("chain", symbol, days, q.get("force") == "1", {}))
+            return self.send({"status": "loading"})
+        if u.path == "/api/bars":
+            key, start = q.get("tf", ""), q.get("start", "")
+            if key not in ib_history.SPECS or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", start):
+                return self.send({"status": "invalid", "error": "周期或日期不对"})
+            if not get_cached(symbol):
+                return self.send({"status": "invalid", "error": "请先查询 " + symbol})
+            with lock:
+                if state["status"] == "loading":
+                    return self.send({"status": "busy", "symbol": state["symbol"]})
+                state.update(symbol=symbol, status="loading", job="bars", msg="准备补读 K 线", done=0, total=0,
+                             error="", notice="")
+            jobs.put(("bars", symbol, key, start))
             return self.send({"status": "loading"})
         self.send({"error": "not found"}, code=404)
 
@@ -1050,6 +1225,7 @@ ul{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;font-si
   <section class="panel">
     <div class="row">
       <h1 id="title">期权持仓看板</h1>
+      <a class="btn chip" href="/market">市场环境</a>
       <a class="btn chip" href="/desk">交易台</a>
       <a class="btn chip" href="/sim">打开期权模拟器</a>
       <a class="btn chip" href="/easy">按支撑阻力选方案</a>
@@ -1620,12 +1796,50 @@ $('cv').addEventListener('wheel',function(e){
 function daysAgo(n){ const d=new Date(Date.now()-n*86400000); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
 function syncStart(){
   const a=(D.bars||{})[tf]||[];
-  if(!a.length){ $('k-note').textContent='这个周期没有读到 K 线数据。'; return; }
+  if(!a.length){ $('k-note').textContent='这个周期还没有读取，选好起始日期后会自动向 IBKR 读取。'; return; }
   const n=Math.min(viewN,a.length), first=a[0][0].slice(0,10), last=a[a.length-1][0].slice(0,10);
   const d1=(D.bars['1d']||[]); $('kstart').min=d1.length?d1[0][0].slice(0,10):first; $('kstart').max=last; $('kstart').value=a[a.length-n][0].slice(0,10);
-  $('k-note').textContent=TFN[tf]+' K 线已读取 '+first+' 到 '+last+' 的数据，起始日期可以在这个范围内任意选择。周期越短，能看的历史越短；选的时间超出范围时会自动换成更长的周期。';
+  $('k-note').textContent=TFN[tf]+' K 线本地已有 '+first+' 到 '+last+' 的数据。选更早的起始日期时，只向 IBKR 补读缺的那一段；超过这个周期能读的最长历史（'+CAP[tf]+' 天）时会自动换成更长的周期。';
+}
+/* ---------- 按需补读：选的起始日期早于已读到的数据时，只向 IBKR 补读缺的那一段 ---------- */
+const CAP={'5m':60,'15m':365,'30m':365,'1h':730,'2h':1095,'1d':7300,'iv':1825};   // 每个周期最多能往前读多少天
+const asked={};      // 已经请求过的“周期+日期”，避免反复请求
+let barsBusy=false;
+function capStart(k){ return daysAgo(CAP[k]); }
+function needBars(k,dateStr){
+  const s=(D.starts||{})[k];
+  if(s) return s>dateStr;            // 已经向 IBKR 请求过 s 之后的数据，比它晚的日期不用再读
+  const a=k==='iv'?((D.vol||[]).filter(r=>r[2]!=null)):((D.bars||{})[k]||[]);
+  return !a.length || a[0][0].slice(0,10)>dateStr;
+}
+async function requestBars(k,dateStr,after){
+  if(barsBusy || asked[k+dateStr]) return false;
+  asked[k+dateStr]=true; barsBusy=true;
+  const name=k==='iv'?'隐含波动率历史':(TFN[k]||k)+' K 线';
+  setStatus('loading','正在向 IBKR 补读 '+name+'（只读 '+dateStr+' 之后本地还没有的部分）…',0,0);
+  let r;
+  try{ r=await api('/api/bars?symbol='+encodeURIComponent(curSymbol)+'&tf='+k+'&start='+dateStr); }
+  catch(e){ barsBusy=false; setStatus('error','看板程序没有响应'); return false; }
+  if(r.status==='busy'){ barsBusy=false; delete asked[k+dateStr]; setStatus('loading','IBKR 正在读取 '+r.symbol+'，稍后自动补读…',0,0); setTimeout(()=>requestBars(k,dateStr,after),3000); return true; }
+  if(r.status!=='loading'){ barsBusy=false; setStatus('error',r.error||'补读失败'); return false; }
+  const tick=async function(){
+    let st; try{ st=await api('/api/state'); }catch(e){ return setTimeout(tick,1500); }
+    if(st.status==='loading'){ setStatus('loading',st.msg||'正在补读…',0,0); return setTimeout(tick,1000); }
+    barsBusy=false;
+    if(st.status==='error'){ setStatus('error',st.error); return; }
+    const d=await api('/api/data?symbol='+encodeURIComponent(curSymbol));
+    if(!d.error){ D.bars=d.bars; D.vol=d.vol; D.starts=d.starts; }
+    setStatus('ready','已补读 '+name+'。'+(st.notice||''));
+    if(after) after();
+  };
+  setTimeout(tick,800);
+  return true;
 }
 function setStart(dateStr,nodraw){
+  // 当前周期在本地没有这么早的数据，而且没超过这个周期能读的上限：去补读，读完再画
+  if(D && needBars(tf,dateStr) && dateStr>=capStart(tf) && !asked[tf+dateStr]){
+    const k=tf; requestBars(k,dateStr,()=>{ if(tf===k) setStart(dateStr); });
+  }
   const a=(D.bars||{})[tf]||[];
   const n=a.filter(b=>b[0].slice(0,10)>=dateStr).length;
   viewN=Math.max(n,Math.min(10,a.length));
@@ -1644,6 +1858,7 @@ function fitTf(dateStr){
   const order=['15m','30m','1h','2h','1d'], bars=D.bars||{};
   const covers=k=>(bars[k]||[]).length && bars[k][0][0].slice(0,10)<=dateStr;
   if(covers(tf)) return;
+  if(dateStr>=capStart(tf)) return;      // 这个周期能读到这么早，setStart 会去补读，不换周期
   for(let i=order.indexOf(tf)+1;i<order.length;i++){ if(covers(order[i])){ useTf(order[i]); return; } }
   if((bars['1d']||[]).length) useTf('1d');
 }
@@ -1796,6 +2011,8 @@ $('idx-chips').addEventListener('click',function(e){
 document.querySelectorAll('[data-vr]').forEach(b=>b.addEventListener('click',function(){
   volN=+this.dataset.vr;
   document.querySelectorAll('[data-vr]').forEach(x=>x.setAttribute('aria-pressed',x===this));
+  // 隐含波动率历史默认只读一年；选更长的范围时再补读（交易日换算成日历日）
+  if(D){ const st=volN>=99999?capStart('iv'):daysAgo(Math.ceil(volN*1.46)); if(needBars('iv',st)) requestBars('iv',st<capStart('iv')?capStart('iv'):st,()=>renderVol()); }
   if(charts.vc1) charts.vc1.n=volN; if(charts.vc2) charts.vc2.n=volN; drawLines('vc1'); drawLines('vc2');
 }));
 $('tg-trail').addEventListener('click',function(){ showTrail=!showTrail; this.setAttribute('aria-pressed',showTrail); if(D) renderVol(); });
@@ -2361,10 +2578,12 @@ def main():
         webbrowser.open(url)
         return
     threading.Thread(target=worker, daemon=True).start()
+    start_market()
     print("Options panel is running at", url, "(demo data)" if DEMO else "")
     print("Keep this window open. Press Ctrl+C to stop.")
     if "--no-browser" not in sys.argv:
-        webbrowser.open(url + ("/desk" if "--desk" in sys.argv else ""))   # --desk：直接打开交易台
+        # 默认打开市场环境首页；--desk 直接打开交易台，--options 打开期权看板
+        webbrowser.open(url + ("/desk" if "--desk" in sys.argv else "" if "--options" in sys.argv else "/market"))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

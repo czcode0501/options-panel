@@ -25,3 +25,8 @@ Thumbs.db
 *.sas7bdat
 *.parquet
 wrds_data/
+
+# 市场环境模块自带的两份公开数据（成分股名单快照、演示模式用的模拟结果）要上传
+!market/sp500_snapshot.csv
+!market/demo_snapshot.json
+.env

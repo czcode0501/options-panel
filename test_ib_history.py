@@ -13,11 +13,12 @@ class FakeIB:
     def __init__(self):
         self.calls = []
 
-    def reqHistoricalData(self, c, endDateTime, durationStr, barSizeSetting, whatToShow, useRTH, timeout):
+    def reqHistoricalData(self, c, endDateTime, durationStr, barSizeSetting="", whatToShow="", useRTH=True, timeout=0):
         self.calls.append((str(endDateTime)[:10], durationStr))
         n, unit = durationStr.split()
         days = int(n) * (365 if unit == "Y" else 1)
         end = endDateTime.date() if endDateTime else TODAY + timedelta(days=1)
+        end = min(end, TODAY + timedelta(days=1))
         out, d = [], end - timedelta(days=days)
         while d < end:
             if d.weekday() < 5:
@@ -87,6 +88,22 @@ def main():
         p.wait(("same",))
         p.wait(("same",))
         assert clock[0] - t >= 15
+
+        # 9. 长请求超时：自动拆成每段不超过 180 天，从近往远补齐
+        class SlowIB(FakeIB):
+            def reqHistoricalData(self, c, endDateTime, durationStr, **kw):
+                n, unit = durationStr.split()
+                if unit != "D" or int(n) > 180:
+                    self.calls.append(("timeout", durationStr))
+                    raise TimeoutError()
+                return FakeIB.reqHistoricalData(self, c, endDateTime, durationStr, **kw)
+        slow = SlowIB()
+        rows, _ = H.ensure(slow, None, folder, "SNDK", "1d", (TODAY - timedelta(days=400)).isoformat(), pacer, to_row,
+                           now_ts=t0, today=TODAY)
+        assert slow.calls[0][0] == "timeout" and len(slow.calls) >= 4, slow.calls
+        dates = [r[0] for r in rows]
+        assert dates == sorted(set(dates)) and dates[0] <= (TODAY - timedelta(days=395)).isoformat(), dates[:3]
+        print("   长请求超时后分段读取：", slow.calls)
 
         print("全部通过：首次只读所选范围；扩大范围只补更早一段；缩小不请求；过期只补尾部；超限截短；限速生效")
     finally:

@@ -32,6 +32,18 @@ SPECS = {
 DEFAULT_DAYS = {"5m": 5, "15m": 30, "1h": 30, "1d": 400, "iv": 364}
 
 
+REQ_TIMEOUT = 60      # 单个历史数据请求最多等多少秒
+CHUNK_DAYS = 180      # 长请求超时后，每段最多读多少天
+
+
+def _tz(name):
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:
+        return None
+
+
 # ---------------------------------------------------------------- 限速
 
 class Pacer:
@@ -149,22 +161,45 @@ def ensure(ib, contract, folder, symbol, key, want_start, pacer, to_row, on_msg=
     reqs, want_start, clamped = plan(store, want_start, now_ts, today)
     size, what = SPECS[key][0], SPECS[key][1]
     got_any = False
+    def one(end_dt, days):
+        dur = duration_str(days)
+        if on_msg:
+            on_msg(f"读取 {symbol} {key} K 线：{('到 ' + str(end_dt)[:10]) if end_dt else '最新'}，{dur}")
+        pacer.wait((symbol, key, str(end_dt), dur),
+                   on_wait=(lambda d: on_msg(f"排队中，避免超过 IBKR 的请求频率（约 {int(d) + 1} 秒）")) if on_msg else None)
+        return ib.reqHistoricalData(contract, endDateTime=end_dt, durationStr=dur, barSizeSetting=size,
+                                    whatToShow=what, useRTH=True, timeout=REQ_TIMEOUT) or []
+
+    def chunked(end_dt, days):
+        """一次读太长会超时（IBKR 晚上或刚登录时尤其慢）：拆成每段不超过 CHUNK_DAYS 天，从近往远读。"""
+        out, cur, left = [], end_dt, days
+        while left > 0:
+            n = min(CHUNK_DAYS, left)
+            bars = one(cur, n)
+            if not bars:
+                break
+            out = list(bars) + out
+            first = bars[0].date
+            cur = first if isinstance(first, datetime) else datetime(first.year, first.month, first.day, tzinfo=_tz(tz))
+            left -= n
+        return out
+
+    got_any = False
     for end, days in reqs:
         end_dt = ""
         if end:
-            try:
-                from zoneinfo import ZoneInfo
-                end_dt = datetime.fromisoformat(end).replace(tzinfo=ZoneInfo(tz))
-            except Exception:
-                end_dt = datetime.fromisoformat(end)
-        dur = duration_str(days)
-        if on_msg:
-            on_msg(f"读取 {symbol} {key} K 线：{'到 ' + end if end else '最新'}，{dur}")
-        pacer.wait((symbol, key, str(end_dt), dur),
-                   on_wait=(lambda d: on_msg(f"排队中，避免超过 IBKR 的请求频率（约 {int(d) + 1} 秒）")) if on_msg else None)
-        bars = ib.reqHistoricalData(contract, endDateTime=end_dt, durationStr=dur, barSizeSetting=size,
-                                    whatToShow=what, useRTH=True, timeout=40)
-        rows = [to_row(b) for b in (bars or [])]
+            end_dt = datetime.fromisoformat(end).replace(tzinfo=_tz(tz))
+        try:
+            bars = one(end_dt, days)
+        except ConnectionError:
+            raise
+        except Exception:
+            if days <= CHUNK_DAYS:
+                raise
+            if on_msg:
+                on_msg(f"{symbol} {key} 一次读不完，改为分段读取")
+            bars = chunked(end_dt or datetime.now(_tz(tz)), days)
+        rows = [to_row(b) for b in bars]
         if rows:
             got_any = True
         store.merge(rows)
